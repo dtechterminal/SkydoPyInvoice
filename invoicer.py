@@ -1,6 +1,11 @@
+from __future__ import annotations
+
 import os
+import re
 import sys
 import json
+import calendar
+import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
 import argparse
@@ -248,12 +253,27 @@ def save_cached_token(*, token: str, expiry_iso: str | None, merchant_secret: st
 # Helpers for invoice item generation
 # ----------------------------------
 
-def get_invoice_items(year, month, rate_per_hour, name):
+def get_invoice_items(year, month, rate_per_hour, name, rate_change_date=None, new_rate=None):
     """Generate weekly invoice items for the given month.
 
     Only counts Monday–Friday, 8 hours/day. Splits the month into week-long
     blocks starting from the first weekday.
+
+    If ``rate_change_date`` (a ``datetime``) and ``new_rate`` are provided, any
+    weekday on or after that date is billed at ``new_rate`` while earlier days
+    keep ``rate_per_hour``. When a change lands mid-week, that week is split into
+    two line items so each segment carries the correct rate.
     """
+
+    change_dt = None
+    if rate_change_date is not None and new_rate is not None:
+        # Normalize to a date-only boundary for day-level comparison
+        change_dt = rate_change_date
+
+    def rate_for(day):
+        if change_dt is not None and day.date() >= change_dt.date():
+            return new_rate
+        return rate_per_hour
 
     def get_first_weekday(year, month):
         first_day = datetime(year, month, 1)
@@ -267,41 +287,47 @@ def get_invoice_items(year, month, rate_per_hour, name):
     def create_week_description(start_date, end_date):
         return f"{start_date.strftime('%m-%d-%Y')} - {end_date.strftime('%m-%d-%Y')}"
 
+    def make_segment(days):
+        rate = rate_for(days[0])
+        quantity = 8 * len(days)
+        return {
+            "quantity": quantity,
+            "igstApplicable": True,
+            "description": create_week_description(days[0], days[-1]),
+            "sac": None,
+            "rate": rate,
+            "igst": None,
+            "cgst": None,
+            "sgst": None,
+            "name": name,
+            "unit": "HOUR",
+            "total": quantity * rate,
+        }
+
     def generate_weekly_schedule(year, month, rate_per_hour):
         schedule_list = []
         first_weekday = get_first_weekday(year, month)
         current_date = first_weekday
 
         while current_date.month == month:
-            days_in_week = 0
-            week_end_date = current_date
+            # Collect the consecutive weekdays (Mon–Fri) in this block
+            week_days = []
+            cursor = current_date
+            while cursor.weekday() < 5 and cursor.month == month:
+                week_days.append(cursor)
+                cursor += timedelta(days=1)
 
-            # Count only weekdays (Monday to Friday)
-            while week_end_date.weekday() < 5 and week_end_date.month == month:
-                days_in_week += 1
-                week_end_date += timedelta(days=1)
+            # Split the week into segments of constant rate (handles a rate
+            # change that lands mid-week; a no-op when the rate is uniform)
+            seg_start = 0
+            for i in range(1, len(week_days)):
+                if rate_for(week_days[i]) != rate_for(week_days[seg_start]):
+                    schedule_list.append(make_segment(week_days[seg_start:i]))
+                    seg_start = i
+            if week_days:
+                schedule_list.append(make_segment(week_days[seg_start:]))
 
-            week_end_date -= timedelta(days=1)  # Adjust end_date to the last weekday
-
-            description = create_week_description(current_date, week_end_date)
-            quantity = 8 * days_in_week
-            total = quantity * rate_per_hour
-
-            schedule_dict = {
-                "quantity": quantity,
-                "igstApplicable": True,
-                "description": description,
-                "sac": None,
-                "rate": rate_per_hour,
-                "igst": None,
-                "cgst": None,
-                "sgst": None,
-                "name": name,
-                "unit": "HOUR",
-                "total": total,
-            }
-            schedule_list.append(schedule_dict)
-            current_date = week_end_date + timedelta(days=3)  # Move to the next Monday
+            current_date = week_days[-1] + timedelta(days=3)  # Move to next Monday
 
         return schedule_list
 
@@ -434,6 +460,9 @@ class SkydoAPI:
         include_signature: bool = True,
         lut: str | None = None,
         notes: str | None = None,
+        rate_override: float | None = None,
+        rate_change_date: "datetime | None" = None,
+        new_rate: float | None = None,
     ):
         logger.info(
             "Initializing SkydoAPI | client=%s | item=%s | year=%s | month=%s",
@@ -449,6 +478,9 @@ class SkydoAPI:
         self.year = current_date.year if not year else int(year)
         self.month = current_date.month if not month else int(month)
         self.timeout = timeout
+        self.rate_override = rate_override
+        self.rate_change_date = rate_change_date
+        self.new_rate = new_rate
 
         if session is not None:
             self.session = session
@@ -639,17 +671,31 @@ class SkydoAPI:
         self._post(endpoint, json_payload=payload)
 
     def choose_items(self, item):
+        # Base (pre-change) rate: CLI override wins over the item's stored rate
+        base_rate = self.rate_override if self.rate_override is not None else item["rate"]
         logger.info(
-            "Adding invoice items | item=%s | month=%02d/%04d | rate=%s %s/hr",
+            "Adding invoice items | item=%s | month=%02d/%04d | rate=%s %s/hr%s",
             item.get("name"),
             self.month,
             self.year,
             item.get("currency"),
-            item.get("rate"),
+            base_rate,
+            (
+                f" | rate->%s from %s" % (self.new_rate, self.rate_change_date.strftime("%m-%d-%Y"))
+                if self.rate_change_date is not None and self.new_rate is not None
+                else ""
+            ),
         )
 
-        # Generate weekly items (old behavior preserved)
-        weekly = get_invoice_items(self.year, self.month, item["rate"], item["name"])
+        # Generate weekly items (splits mid-month if a rate change is configured)
+        weekly = get_invoice_items(
+            self.year,
+            self.month,
+            base_rate,
+            item["name"],
+            rate_change_date=self.rate_change_date,
+            new_rate=self.new_rate,
+        )
         hours_total = sum(w["quantity"] for w in weekly)
         sub_total = sum(w["total"] for w in weekly)
 
@@ -739,6 +785,393 @@ class SkydoAPI:
         }
         self._post(endpoint, json_payload=payload)
         logger.info("Bank account updated | id=%s | currency=%s | type=%s", bank_account_id, currency, skydo_bank_type)
+
+
+# ----------------------------------
+# LUT validity
+# ----------------------------------
+
+# Personal settings live outside the code, for example:
+#   {"lut_financial_years": {"AD0000000000000": "2026-27"},
+#    "invoice_number_format": "INV-{year}-M{month}"}
+CONFIG_PATH = os.path.expanduser(os.environ.get("SKYDO_INVOICER_CONFIG", "~/.config/skydo-invoicer/config.json"))
+
+
+def load_config(path: str = CONFIG_PATH) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print(f"WARNING: could not read {path}: {e}", file=sys.stderr)
+        return {}
+
+
+CONFIG = load_config()
+
+# Financial year each LUT is approved for, as stated on its GST RFD-11A order.
+# Do not infer it from the number: a LUT can be filed in one year and approved
+# for a later one. Add an entry to the config when a new LUT is approved.
+LUT_FINANCIAL_YEARS = CONFIG.get("lut_financial_years", {})
+LUT_RENEWAL_NOTICE_DAYS = 45
+
+
+def financial_year(year: int, month: int) -> str:
+    """Indian financial year (April-March) containing the month, e.g. '2026-27'."""
+    start = year if month >= 4 else year - 1
+    return f"{start}-{(start + 1) % 100:02d}"
+
+
+def check_lut(lut: str, lut_fy: str | None, year: int, month: int, today: datetime) -> tuple[str | None, str | None]:
+    """Check that a LUT covers the invoice. Returns (error, warning).
+
+    The invoice may be dated in the billed month or on the day it is created,
+    so it is an error only if the LUT covers neither, and a warning if it
+    covers just one of them.
+    """
+    lut = lut.strip().upper()
+    known = LUT_FINANCIAL_YEARS.get(lut)
+    if lut_fy:
+        m = re.fullmatch(r"(\d{4})-(\d{2})", lut_fy.strip())
+        if not m or (int(m[1]) + 1) % 100 != int(m[2]):
+            return f"Invalid --lut-fy {lut_fy!r}; expected a financial year like 2026-27.", None
+        lut_fy = lut_fy.strip()
+        if known and known != lut_fy:
+            return f"LUT {lut} is recorded as valid for FY {known}, but --lut-fy says {lut_fy}.", None
+    fy = lut_fy or known
+    if not fy:
+        return (
+            f"Validity of LUT {lut} is unknown. Check the year on its GST RFD-11A order, then pass "
+            f"--lut-fy (e.g. 2027-28) or add it to lut_financial_years in {CONFIG_PATH}."
+        ), None
+
+    period_fy = financial_year(year, month)
+    today_fy = financial_year(today.year, today.month)
+    if fy not in (period_fy, today_fy):
+        state = "has EXPIRED" if fy < period_fy else "is not valid yet"
+        return f"LUT {lut} {state}: it covers FY {fy}, but this invoice is for FY {period_fy}.", None
+    if period_fy != today_fy:
+        return None, (
+            f"LUT {lut} covers only FY {fy}. The billed month is in FY {period_fy} and today is in "
+            f"FY {today_fy}, so make sure the invoice date falls in FY {fy}."
+        )
+    end = datetime(int(fy[:4]) + 1, 3, 31)
+    days_left = (end.date() - today.date()).days
+    if days_left <= LUT_RENEWAL_NOTICE_DAYS:
+        next_fy = financial_year(end.year, 4)
+        return None, f"LUT {lut} expires on {end:%d %b %Y} ({days_left} days left). File the LUT for FY {next_fy}."
+    return None, None
+
+
+# ----------------------------------
+# Finalise & email (--finalize / --send)
+# ----------------------------------
+
+INVOICE_NUMBER_FORMAT = os.environ.get("SKYDO_INVOICE_NUMBER_FORMAT") or CONFIG.get("invoice_number_format")
+INVOICE_NUMBER_MAX = 16  # Skydo's limit
+PAYMENT_TERMS_DAYS = {"Immediate": 0, "Net 15": 15, "Net 30": 30, "Net 45": 45, "Net 60": 60}
+CACHE_DIR = os.path.expanduser("~/.cache/skydo-invoicer")
+
+# Skydo's API label -> label on the invoice, in the invoice's order
+BANK_LABELS = {
+    "Payment Method": "Payment method",
+    "Account Number": "Account number",
+    "ACH routing number": "ACH routing number",
+    "Fedwire routing number": "Fedwire routing number",
+    "Account Type": "Account type",
+    "Bank Name": "Bank name",
+    "Bank Address": "Beneficiary address",
+    "Account Name": "Account holder name",
+}
+
+
+class IssueError(Exception):
+    """A reason the invoice cannot be finalised or emailed, worded for the user."""
+
+
+def default_invoice_date(year: int, month: int, today: datetime) -> datetime:
+    """Last day of the billed month, or today if that is still ahead."""
+    last = datetime(year, month, calendar.monthrange(year, month)[1])
+    return min(last, datetime(today.year, today.month, today.day))
+
+
+class InvoiceIssuer:
+    """Finalises a draft and emails it, the way Skydo's website does."""
+
+    BASE_URL = SkydoAPI.BASE_URL
+
+    def __init__(self, session: requests.Session, timeout: int = 30):
+        self.session = session
+        self.timeout = timeout
+
+    # ------------- HTTP -------------
+    def _call(self, method: str, endpoint: str, *, server: str = "https://api.skydo.com", **kwargs) -> dict:
+        resp = self.session.request(
+            method, f"{self.BASE_URL}/{endpoint}", headers={"x-server": server}, timeout=self.timeout, **kwargs
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        # Skydo reports failures as HTTP 200 with success=false
+        if isinstance(body, dict) and body.get("success") is False:
+            raise IssueError(body.get("message") or f"Skydo rejected {endpoint}")
+        return body
+
+    def _route(self, method: str, path: str, **kwargs) -> dict:
+        return self._call(method, "route", params={"path": path}, **kwargs)
+
+    @staticmethod
+    def fetch_asset(url: str) -> bytes:
+        """Download a public font or logo, keeping a copy for next time."""
+        folder = os.path.join(CACHE_DIR, "assets")
+        path = os.path.join(folder, hashlib.sha256(url.encode()).hexdigest())
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                return f.read()
+        # A plain request: these are public files, so the login token stays out of it
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        os.makedirs(folder, exist_ok=True)
+        with open(path + ".tmp", "wb") as f:
+            f.write(resp.content)
+        os.replace(path + ".tmp", path)
+        return resp.content
+
+    # ------------- Before the draft -------------
+    def list_invoices(self) -> list[dict]:
+        found, page = [], 0
+        while True:
+            body = self._call(
+                "GET",
+                "invoices",
+                params={"page": page, "size": 40, "isFilterApplied": "false", "isInvoiceListPage": "true"},
+            )
+            if "invoices" not in body:
+                raise IssueError("Could not read your existing invoices from Skydo.")
+            found += body["invoices"]
+            page += 1
+            if page >= (body.get("filterPageInfo") or {}).get("totalPages", 1):
+                return found
+
+    def prepare(self, client_name: str, number: str) -> dict:
+        """Check the number is free and collect the bank details and recipients."""
+        invoices = self.list_invoices()
+        if any((i.get("exporterSystemInvoiceId") or "").lower() == number.lower() for i in invoices):
+            raise IssueError(f"Invoice {number} already exists in Skydo.")
+        # Listed newest first
+        previous = next(
+            (
+                i
+                for i in invoices
+                if ((i.get("importer") or {}).get("businessName") or "").lower() == client_name.lower()
+                and i.get("invoiceType") == "INVOICE"
+            ),
+            None,
+        )
+        if not previous:
+            raise IssueError(
+                f"{client_name} has no earlier invoice to copy bank details from. Finalise the first one in Skydo."
+            )
+        bank = self._route("GET", f"/reminder/bank/account/fields/{previous['id']}")["data"]["accountFields"]
+        emails = self._route("GET", f"reminder/emails/invoice/{previous['id']}").get("data") or []
+        return {
+            "bank": {f["label"]: f["value"] for f in bank},
+            "emails": {kind: [e["email"] for e in emails if e["type"] == kind] for kind in ("to", "cc", "bcc")},
+        }
+
+    # ------------- After the draft -------------
+    def details(self, draft_id: int) -> tuple[dict, dict]:
+        data = self._call("GET", "create-invoice/get-invoice-details", server="CHALLAN", params={"invoiceId": draft_id})["data"]
+        return data["invoiceDetails"], data["cacheDetails"]
+
+    @staticmethod
+    def bank_fields(bank: dict, details: dict, cache: dict) -> list[tuple[str, str]]:
+        """Bank details for the PDF, checked against the account on the draft."""
+        account = details["invoiceBankAccount"]["skydoBankAccount"]
+        unknown = set(bank) - set(BANK_LABELS)
+        missing = set(BANK_LABELS) - set(bank)
+        if unknown or missing:
+            raise IssueError(f"Skydo's bank details have changed shape ({', '.join(sorted(unknown | missing))}).")
+        fedwire = next(
+            (
+                a["routingNumber"]
+                for a in cache.get("skydoBankAccounts") or []
+                if a.get("routingCodeType") == "wire_routing_number"
+                and a.get("accountProvider") == account.get("accountProvider")
+            ),
+            None,
+        )
+        for label, expected in (
+            ("Account Number", account.get("accountNumber")),
+            ("ACH routing number", account.get("routingNumber")),
+            ("Fedwire routing number", fedwire),
+        ):
+            if bank[label] != expected:
+                raise IssueError(f"{label} on the last invoice ({bank[label]}) does not match the draft ({expected}).")
+        fields = [(shown, bank[label]) for label, shown in BANK_LABELS.items()]
+        fields.insert(1, ("Account currency", account["currency"]))
+        return fields
+
+    def finalise(self, draft_id: int, pdf: bytes, *, number: str, invoice_date: str, due_date: str, terms: str) -> int:
+        """Finalise the draft and return the id Skydo gives the finished invoice."""
+        failure = None
+        try:
+            self._call(
+                "POST",
+                "route/file",
+                server="CHALLAN",
+                params={"path": "challan/finalize/invoice"},
+                files={"invoiceFile": ("blob", pdf, "application/pdf")},
+                data={
+                    "invoiceId": str(draft_id),
+                    "paymentTerms": terms,
+                    "invoiceDate": invoice_date,
+                    "dueDate": due_date,
+                    "invoiceNumber": number,
+                },
+            )
+        except (requests.RequestException, ValueError, IssueError) as e:
+            failure = {
+                "INVOICE_NUMBER_EXISTS": f"Invoice {number} already exists in Skydo.",
+                "CREATE_E_INVOICE": f"Skydo rejected the number {number} (too long?).",
+            }.get(str(e), str(e))
+        # Ask Skydo rather than trust the reply: a timeout may still have worked
+        try:
+            details, _ = self.details(draft_id)
+        except Exception as e:
+            raise IssueError(
+                f"Could not confirm whether {number} was finalised ({failure or e}). Check Skydo before running this again."
+            )
+        if details.get("invoiceState") != "FINALIZED" or not details.get("alphaInvoiceId"):
+            raise IssueError(f"{number} was not finalised: {failure or 'Skydo still shows a draft'}. The draft is kept.")
+        if details.get("invoiceNumber") != number:
+            raise IssueError(f"Skydo finalised it as {details.get('invoiceNumber')}, not {number}. It was not emailed.")
+        return details["alphaInvoiceId"]
+
+    def email(self, invoice_id: int, recipients: dict) -> None:
+        self._route(
+            "POST",
+            f"reminder/invoice/{invoice_id}",
+            json={"isTesting": False, **recipients, "emailType": "INVOICE_EMAIL"},
+        )
+
+
+def plan_issue(args, year: int, month: int, now: datetime) -> dict:
+    """Work out number and dates from the arguments. Needs no login."""
+    if not 1 <= month <= 12:
+        raise IssueError(f"Invalid month {month}.")
+    if not (args.invoice_number or INVOICE_NUMBER_FORMAT):
+        raise IssueError(f"Pass --invoice-number, or set invoice_number_format in {CONFIG_PATH}.")
+    number = args.invoice_number or INVOICE_NUMBER_FORMAT.format(year=year, month=month)
+    if len(number) > INVOICE_NUMBER_MAX:
+        raise IssueError(f"Invoice number {number} is longer than {INVOICE_NUMBER_MAX} characters.")
+    if args.invoice_date:
+        try:
+            date = datetime.strptime(args.invoice_date, "%Y-%m-%d")
+        except ValueError:
+            raise IssueError(f"Invalid --invoice-date {args.invoice_date!r}; expected YYYY-MM-DD.")
+        if date.date() > now.date():
+            raise IssueError("--invoice-date is in the future; Skydo does not allow that.")
+    else:
+        date = default_invoice_date(year, month, now)
+    if args.include_lut:
+        if not args.lut:
+            raise IssueError("Pass --lut (or --no-include-lut) before finalising.")
+        # The invoice date is now known, so the LUT has to cover exactly that year
+        lut_error, _ = check_lut(args.lut, args.lut_fy, date.year, date.month, date)
+        if lut_error:
+            raise IssueError(lut_error)
+    try:
+        import invoice_pdf  # noqa: F401
+    except ImportError as e:
+        raise IssueError(f"{e}. Run: python -m pip install fpdf2")
+    return {
+        "number": number,
+        "invoice_date": date.strftime("%Y-%m-%d"),
+        "due_date": (date + timedelta(days=PAYMENT_TERMS_DAYS[args.payment_terms])).strftime("%Y-%m-%d"),
+        "terms": args.payment_terms,
+    }
+
+
+def pick_recipients(args, saved: dict) -> dict:
+    """--to/--cc/--bcc each replace that list; otherwise use the client's saved ones."""
+    chosen = {}
+    for kind in ("to", "cc", "bcc"):
+        given = getattr(args, kind)
+        chosen[kind] = saved[kind] if given is None else [e.strip() for e in given.split(",") if e.strip()]
+        bad = [e for e in chosen[kind] if not re.fullmatch(r"[^@\s,]+@[^@\s,]+\.[^@\s,]+", e)]
+        if bad:
+            raise IssueError(f"Not an email address: {', '.join(bad)}")
+    if not chosen["to"]:
+        raise IssueError("No saved recipient for this client. Pass --to.")
+    return chosen
+
+
+def issue_invoice(issuer: InvoiceIssuer, draft_id: int, plan: dict, prepared: dict, recipients: dict | None, args) -> None:
+    """Build the PDF, confirm with the user, finalise, and email if recipients are given."""
+    import invoice_pdf
+
+    details, cache = issuer.details(draft_id)
+    if details["invoiceBuyer"]["name"].lower() != args.client_name.lower():
+        raise IssueError(f"The draft is for {details['invoiceBuyer']['name']}, not {args.client_name}.")
+    if args.include_lut and (details["invoiceOtherDetail"].get("lut") or "") != args.lut:
+        raise IssueError("The LUT is missing from the draft.")
+    try:
+        pdf = invoice_pdf.render_invoice(
+            details,
+            number=plan["number"],
+            invoice_date=plan["invoice_date"],
+            due_date=plan["due_date"],
+            payment_terms=plan["terms"],
+            bank_fields=issuer.bank_fields(prepared["bank"], details, cache),
+            fetch=issuer.fetch_asset,
+        )
+    except ValueError as e:
+        raise IssueError(f"Could not build the PDF: {e}. Finalise this one in Skydo.")
+    folder = os.path.join(CACHE_DIR, "invoices")
+    os.makedirs(folder, exist_ok=True)
+    pdf_path = os.path.join(folder, f"{re.sub(r'[^A-Za-z0-9._-]', '_', plan['number'])}.pdf")
+    with open(pdf_path, "wb") as f:
+        f.write(pdf)
+
+    money = details["invoiceFinancial"]
+    print(f"\n\n{plan['number']} for {details['invoiceBuyer']['name']}: {money['currency']} {money['total']:,.2f}")
+    for item in details["invoiceItems"]:
+        print(f"  {item['description']}  {item['quantity']:g} h x {item['rate']:g} = {item['total']:,.2f}")
+    print(f"  Dated {plan['invoice_date']}, due {plan['due_date']} ({plan['terms']})")
+    print(f"  PDF: {pdf_path}")
+    if recipients:
+        for kind in ("to", "cc", "bcc"):
+            if recipients[kind]:
+                print(f"  Email {kind}: {', '.join(recipients[kind])}")
+    if not args.yes:
+        action = "Finalise and email" if recipients else "Finalise"
+        try:
+            answer = input(f"{action} this invoice? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in {"y", "yes"}:
+            print(f"Nothing finalised or sent. The draft is at https://dashboard.skydo.com/draft/{draft_id}")
+            return
+
+    invoice_id = issuer.finalise(
+        draft_id,
+        pdf,
+        number=plan["number"],
+        invoice_date=plan["invoice_date"],
+        due_date=plan["due_date"],
+        terms=plan["terms"],
+    )
+    print(f"Finalised {plan['number']}.")
+    if recipients:
+        try:
+            issuer.email(invoice_id, recipients)
+        except Exception as e:
+            raise IssueError(
+                f"{plan['number']} is finalised, but emailing it failed or was not confirmed: {e}\n"
+                "Open it in Skydo, check its email history, and use 'Email invoice' there if it was not sent."
+            )
+        print(f"Emailed {plan['number']} to {', '.join(recipients['to'])}.")
 
 
 # ----------------------------------
@@ -862,8 +1295,26 @@ def parse_args():
         help="LUT number to include in invoice 'Other Details' (e.g., AD0000000000000)",
     )
     parser.add_argument(
+        "--lut-fy",
+        help="Financial year the LUT is approved for (e.g., 2026-27); needed only if it is not in the config file",
+    )
+    parser.add_argument(
         "--notes",
         help="Optional notes to include in invoice 'Other Details'",
+    )
+    parser.add_argument(
+        "--rate",
+        type=float,
+        help="Override the base (pre-change) hourly rate instead of using the item's stored rate",
+    )
+    parser.add_argument(
+        "--rate-change-date",
+        help="Effective date (YYYY-MM-DD) from which --new-rate applies; earlier days keep the base rate",
+    )
+    parser.add_argument(
+        "--new-rate",
+        type=float,
+        help="Hourly rate applied to weekdays on or after --rate-change-date",
     )
     parser.add_argument(
         "--include-lut",
@@ -896,6 +1347,22 @@ def parse_args():
         action="store_true",
         help="Disable the interactive CLI UI/progress spinners (use logs only)",
     )
+    issue = parser.add_argument_group("finalise and email", "Without these flags the script only prepares a draft.")
+    issue.add_argument("--finalize", action="store_true", help="Give the invoice a number and finalise it")
+    issue.add_argument("--send", action="store_true", help="Finalise the invoice and email it to the client")
+    issue.add_argument("--yes", action="store_true", help="Do not ask for confirmation before finalising")
+    issue.add_argument(
+        "--invoice-number",
+        help="Invoice number (default: built from invoice_number_format in the config file and the billed month)",
+    )
+    issue.add_argument(
+        "--invoice-date",
+        help="Invoice date, YYYY-MM-DD (default: last day of the billed month, or today if that is still ahead)",
+    )
+    issue.add_argument("--payment-terms", choices=list(PAYMENT_TERMS_DAYS), default="Net 30", help="Default: Net 30")
+    issue.add_argument("--to", help="Recipients, comma-separated (default: the ones Skydo has saved for the client)")
+    issue.add_argument("--cc", help="CC recipients, comma-separated (default: saved ones)")
+    issue.add_argument("--bcc", help="BCC recipients, comma-separated (default: saved ones)")
     return parser.parse_args()
 
 
@@ -916,6 +1383,26 @@ def main():
 
     if not (year and month):
         year, month = prompt_for_month_year(default_year, default_month)
+
+    # Check the LUT before logging in or creating a draft. Printed directly
+    # because the progress UI swallows log lines.
+    lut_warning = None
+    if args.include_lut:
+        if args.lut:
+            lut_error, lut_warning = check_lut(args.lut, args.lut_fy, year, month, now)
+            if lut_error:
+                print(f"ERROR: {lut_error}\nNo invoice was created.", file=sys.stderr)
+                raise SystemExit(2)
+        else:
+            lut_warning = "No --lut given, so LUT expiry was not checked."
+
+    issuing = args.finalize or args.send
+    if issuing:
+        try:
+            plan = plan_issue(args, year, month, now)
+        except IssueError as e:
+            print(f"ERROR: {e}\nNo invoice was created.", file=sys.stderr)
+            raise SystemExit(2)
 
     # Optional login flow with token cache
     session_for_use = None
@@ -1004,8 +1491,35 @@ def main():
         year,
     )
 
+    rate_change_date = None
+    if args.rate_change_date:
+        try:
+            rate_change_date = datetime.strptime(args.rate_change_date, "%Y-%m-%d")
+        except ValueError:
+            logger.error("Invalid --rate-change-date %r; expected YYYY-MM-DD", args.rate_change_date)
+            raise SystemExit(2)
+        if args.new_rate is None:
+            logger.error("--rate-change-date requires --new-rate")
+            raise SystemExit(2)
+
+    if issuing:
+        if session_for_use is None:  # --cookie was given
+            session_for_use = requests.Session()
+            for part in args.cookie.split("; "):
+                if "=" in part:
+                    session_for_use.cookies.set(*part.split("=", 1))
+        issuer = InvoiceIssuer(session_for_use, timeout=args.timeout)
+        try:
+            ui.inc_total_steps(1)
+            with ui.task(f"Checking {plan['number']} is free"):
+                prepared = issuer.prepare(args.client_name, plan["number"])
+            recipients = pick_recipients(args, prepared["emails"]) if args.send else None
+        except (IssueError, requests.RequestException, ValueError, KeyError) as e:
+            print(f"\nERROR: {e}\nNo invoice was created.", file=sys.stderr)
+            raise SystemExit(2)
+
     try:
-        SkydoAPI(
+        api = SkydoAPI(
             cookie_str=args.cookie,
             client_name=args.client_name,
             item_name=args.item_name,
@@ -1018,11 +1532,28 @@ def main():
             include_signature=args.include_signature,
             lut=args.lut,
             notes=args.notes,
+            rate_override=args.rate,
+            rate_change_date=rate_change_date,
+            new_rate=args.new_rate,
         )
         logger.info("Invoice draft prepared successfully.")
+        if lut_warning:
+            # Shown last: the progress UI clears the screen on every step
+            print(f"\nWARNING: {lut_warning}", file=sys.stderr)
     except Exception:
         logger.exception("Failed to prepare invoice draft.")
         raise SystemExit(1)
+
+    if issuing:
+        try:
+            issue_invoice(issuer, api.invoice_id, plan, prepared, recipients, args)
+        except IssueError as e:
+            print(f"\nERROR: {e}", file=sys.stderr)
+            raise SystemExit(1)
+        except Exception as e:
+            # Only reachable before finalising: finalise() and email() report their own failures
+            print(f"\nERROR: {type(e).__name__}: {e}\nNothing was finalised; the draft is kept.", file=sys.stderr)
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
