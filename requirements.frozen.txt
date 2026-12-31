@@ -1,0 +1,11 @@
+certifi==2025.4.26
+charset-normalizer==3.4.2
+defusedxml==0.7.1
+fonttools==4.60.2
+fpdf2==2.8.4
+idna==3.10
+pillow==11.3.0
+pycryptodome==3.23.0
+requests==2.32.3
+tqdm==4.67.1
+urllib3==2.4.0

@@ -1,77 +1,71 @@
 # SkydoPyInvoice
 
-`SkydoPyInvoice` is a Python module designed for interfacing with the Skydo invoicing system. It automates the creation, management, and finalization of invoices through the Skydo Dashboard API. This module allows users to programmatically add clients, select invoice items, and manage invoice details with a simple, straightforward Python class.
+Creates monthly hourly invoices in [Skydo](https://www.skydo.com) from the command line. It can stop at a draft, or number, finalise and email the invoice.
 
-## Features
+This is an unofficial tool. It uses the same private API as Skydo's website, so a change on their side can break it.
 
-- **Session Management**: Handles user sessions using cookies for authentication.
-- **Invoice Creation**: Automatically generates invoices with unique identifiers.
-- **Client and Item Management**: Allows adding and selecting clients and items dynamically based on input parameters.
-- **Detail Configuration**: Supports custom configurations for invoices including GST handling, addresses, and more.
-- **Logging**: Comprehensive logging for debugging and tracking the flow of data and actions.
+## What it does
 
-## Prerequisites
+- Bills every weekday of the month at 8 hours, with one line per week. It does not know about holidays or leave.
+- Supports a rate override and a rate change partway through the month.
+- Checks that your LUT covers the invoice's financial year before creating anything.
+- Logs in with an email OTP and reuses the session until it expires.
+- With `--finalize` or `--send`, builds the invoice PDF, shows a summary and asks before finalising.
 
-Before you can use the `SkydoPyInvoice`, you need to install Python 3 and the following Python packages:
+## Install
 
-- `requests`: For making HTTP requests.
-- `datetime`: For handling date and time operations.
-
-You can install the required packages using pip:
-
-```bash
-pip install requests
-```
-
-## Installation
-
-Clone this repository to your local machine:
+Needs Python 3.9 or later.
 
 ```bash
 git clone https://github.com/dtechterminal/SkydoPyInvoice.git
-```
-
-Navigate to the cloned directory:
-
-```bash
 cd SkydoPyInvoice
+python -m pip install -r requirements.frozen.txt
 ```
+
+## Settings
+
+Personal settings go in `~/.config/skydo-invoicer/config.json`, not in the code:
+
+```json
+{
+  "lut_financial_years": {"AD0000000000000": "2026-27"},
+  "invoice_number_format": "INV-{year}-M{month}"
+}
+```
+
+- `lut_financial_years`: the year each LUT is approved for, as stated on its GST RFD-11A order. Add an entry when you get a new one.
+- `invoice_number_format`: used by `--finalize` and `--send`. Numbers can be up to 16 characters.
 
 ## Usage
 
-To use the `SkydoPyInvoice` module, you need to import the class from the script and initialize it with the necessary parameters:
+The client and item must already exist in Skydo, spelled the same way.
 
-```python
-from skydo_api import SkydoAPI
+Prepare a draft:
 
-# Initialize the API with cookie string, client name, and item name
-api = SkydoAPI(cookie_str='YOUR_COOKIE_STRING', client_name='Client Name', item_name='Item Name')
+```bash
+python invoicer.py --email you@example.com --client-name "Client" --item-name "Consulting" \
+  --lut AD0000000000000 --year 2026 --month 12
 ```
 
-### Parameters
+Add `--send` to finalise it and email it to the client, or `--finalize` to finalise without emailing.
 
-- `cookie_str`: String. The cookies obtained after authentication with the Skydo system.
-- `client_name`: String. The name of the client for which the invoice is being created.
-- `item_name`: String. The name of the item to add to the invoice.
-- `year`: (Optional) Integer. The year for the invoice (defaults to the current year).
-- `month`: (Optional) Integer. The month for the invoice (defaults to the current month).
+| Option | Meaning |
+|---|---|
+| `--rate` | Hourly rate, instead of the item's saved rate |
+| `--rate-change-date`, `--new-rate` | Use a new rate from this date (`YYYY-MM-DD`) |
+| `--invoice-number` | Override the generated number |
+| `--invoice-date` | Default: last day of the billed month, or today if that is still ahead |
+| `--payment-terms` | `Immediate`, `Net 15`, `Net 30` (default), `Net 45` or `Net 60` |
+| `--to`, `--cc`, `--bcc` | Replace the recipients Skydo has saved for the client |
+| `--yes` | Skip the confirmation prompt |
 
-### Methods
+Run `python invoicer.py --help` for the rest.
 
-- `create_invoice()`: Creates a new invoice.
-- `get_invoice_details()`: Retrieves details of the current invoice.
-- `choose_client(client)`: Selects the client for the invoice.
-- `choose_items(item)`: Adds items to the invoice.
-- `other_details()`: Adds other miscellaneous details to the invoice.
-- `finalize_invoice()`: Finalizes the invoice.
+## Limits of `--finalize` and `--send`
 
-## Contribution
+- The client needs at least one earlier finalised invoice, because bank details are copied from it and checked against the draft.
+- They handle export invoices paid into a Skydo local account. Invoices in INR, or with tax, discounts, SAC codes or payment links, have to be finalised in Skydo.
 
-Contributions to the `SkydoPyInvoice` project are welcome. Please follow these steps to contribute:
+## Files kept on your computer
 
-1. Fork the repository.
-2. Create a new branch (`git checkout -b feature-branch`).
-3. Make your changes.
-4. Commit your changes (`git commit -am 'Add some feature'`).
-5. Push to the branch (`git push origin feature-branch`).
-6. Create a new Pull Request.
+`~/.cache/skydo-invoicer/` holds the login session, downloaded fonts and logos, and a copy of each invoice PDF. Do not share or commit it.
